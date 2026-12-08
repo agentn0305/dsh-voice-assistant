@@ -126,6 +126,10 @@
 - `auto_read.py`：zstd 解压 DSH 会话日志 → 监听 `assistant/message`(只取 text，跳过 reasoning) → `turn/end` 时 POST /speak
 - 修复的坑：初版 state.lines 从 0 起，会把**全部历史回放朗读**；已改为启动时记录基线（history muted）
 - 实测：`attached session-... baseline=1700 lines (history muted)`
+- 只播结论（2026-12）：turn/end 先调 deepseek-chat 把整轮压成一句口语结论（≤45 字）再 POST /speak
+  - 动机：整段朗读 600 字要 40 秒以上，用户明确要求「只播结论」
+  - 代价：每条长回复多一次 API 调用（实测 494–1223 ms），失败时回退规则截取（去代码块/表格/链接，截到标点）
+  - 开关：AR_SUMMARY=off 回到整段念；测试 tests/test_auto_read_summary.py（7 例，urlopen 打桩不联网）
 
 ## B · systemd 常驻（已完成）
 - `~/.config/systemd/user/dsh-tts.service`（kokoro，zf_xiaoyi，Restart=always）
