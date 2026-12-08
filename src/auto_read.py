@@ -4,7 +4,10 @@
 import glob, json, os, re, subprocess, sys, time, urllib.request
 
 SESS_ROOT = os.environ.get("AR_SESSIONS", os.path.expanduser("~/.dsh/sessions"))
-WORKSPACE_DIR = os.environ.get("AR_WORKSPACE", "--home-ubuntu-project-test--")
+# 监听哪些工作区：逗号分隔的会话目录名；* 或 all = ~/.dsh/sessions 下全部工作区
+RAW_WORKSPACE = os.environ.get("AR_WORKSPACE", "*").strip()
+# 只轮询最近 ACTIVE_WINDOW 秒内被写过的会话，避免每次 --poll 都解压几十个旧会话
+ACTIVE_WINDOW = float(os.environ.get("AR_ACTIVE_WINDOW", "600"))
 TTS_URL = os.environ.get("AR_TTS", "http://127.0.0.1:8765/speak")
 POLL = float(os.environ.get("AR_POLL", "1.5"))
 MAX_CHARS = int(os.environ.get("AR_MAX_CHARS", "600"))
@@ -16,12 +19,27 @@ SUMMARY_MODEL = os.environ.get("AR_SUMMARY_MODEL", "deepseek-chat")
 SUMMARY_BASE = os.environ.get("AR_SUMMARY_BASE", "https://api.deepseek.com").rstrip("/")
 CRED_FILE = os.environ.get("AR_CRED_FILE", os.path.expanduser("~/.dsh/.credentials.yaml"))
 
-state = {"path": None, "lines": 0, "buf": []}
+# 每个会话各自一份游标：{path: {"lines": 已处理的日志行数, "size": 文件字节数, "buf": 本轮待播文本}}
+state = {}
 
 
-def newest_session():
-    files = glob.glob(os.path.join(SESS_ROOT, WORKSPACE_DIR, "*/session.v4.jsonl.zstd"))
-    return max(files, key=os.path.getmtime) if files else None
+def workspace_dirs():
+    if RAW_WORKSPACE in ("", "*", "all"):
+        return sorted(d for d in glob.glob(os.path.join(SESS_ROOT, "*")) if os.path.isdir(d))
+    return [os.path.join(SESS_ROOT, w.strip()) for w in RAW_WORKSPACE.split(",") if w.strip()]
+
+
+def active_sessions(now=None):
+    now = now or time.time()
+    out = []
+    for d in workspace_dirs():
+        for path in glob.glob(os.path.join(d, "*/session.v4.jsonl.zstd")):
+            try:
+                if now - os.path.getmtime(path) <= ACTIVE_WINDOW:
+                    out.append(path)
+            except OSError:
+                pass
+    return out
 
 
 def read_lines(path):
@@ -125,51 +143,63 @@ def speak(text):
         print(f"speak failed: {exc!r}", flush=True)
 
 
-def handle(ev):
+def handle(ev, st):
     t = ev.get("type")
     if t == "assistant/message":
         txt = text_of(ev.get("data", {}).get("message") or {})
         if txt:
-            state["buf"].append(txt)
+            st["buf"].append(txt)
     elif t == "turn/end":
-        if state["buf"]:
-            speak(summarize("\n".join(state["buf"])))
-        state["buf"] = []
+        if st["buf"]:
+            speak(summarize("\n".join(st["buf"])))
+        st["buf"] = []
+
+
+def poll_once(seen, now=None):
+    """轮询一次：新会话只记基线不朗读；有变化的会话处理新增行并在 turn/end 播报。"""
+    now = now or time.time()
+    for path in active_sessions(now):       # 多工作区并行跟踪，各留各的游标
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        st = seen.get(path)
+        if st is None:                      # 首次见到：历史不朗读，只读之后的新内容
+            lines = read_lines(path) or []
+            seen[path] = {"lines": len(lines), "size": size, "buf": []}
+            print(f"attached {os.path.basename(os.path.dirname(path))} baseline={len(lines)} lines (history muted)", flush=True)
+            continue
+        if size == st["size"]:              # 没变就不解压
+            continue
+        lines = read_lines(path)
+        if lines is None:
+            continue
+        st["size"] = size
+        if len(lines) < st["lines"]:        # 文件被截断/重建
+            st["lines"] = 0
+            st["buf"] = []
+        for raw in lines[st["lines"]:]:
+            try:
+                handle(json.loads(raw), st)
+            except Exception:
+                pass
+        st["lines"] = len(lines)
+    for path in [p for p in seen if not os.path.exists(p)]:   # 会话被删除：清掉游标
+        seen.pop(path, None)
 
 
 def main():
-    path = newest_session()
-    if not path:
-        print("no session found", flush=True)
-    else:                                  # 启动基线：历史不朗读，只读之后的新内容
-        lines = read_lines(path) or []
-        state["lines"] = len(lines)
-        print(f"attached {os.path.basename(os.path.dirname(path))} baseline={len(lines)} lines (history muted)", flush=True)
+    seen = {}
+    dirs = workspace_dirs()
+    if not dirs:
+        print(f"no workspace session dir under {SESS_ROOT}", flush=True)
+        sys.exit(1)
+    print(f"watching {len(dirs)} workspace(s) {[os.path.basename(d) for d in dirs]} "
+          f"window={int(ACTIVE_WINDOW)}s poll={POLL}s", flush=True)
     while True:
-        cur = newest_session()
-        if cur and cur != path:          # 切到新会话：只记录基线，不朗读历史
-            path = cur
-            lines = read_lines(path) or []
-            state["lines"] = len(lines)
-            state["buf"] = []
-            print(f"attached {os.path.basename(os.path.dirname(path))} baseline={len(lines)} lines", flush=True)
-        elif path:
-            lines = read_lines(path)
-            if lines is not None:
-                if len(lines) < state["lines"]:      # 文件被截断/重建
-                    state["lines"] = 0
-                    state["buf"] = []
-                for raw in lines[state["lines"]:]:
-                    try:
-                        handle(json.loads(raw))
-                    except Exception:
-                        pass
-                state["lines"] = len(lines)
+        poll_once(seen)
         time.sleep(POLL)
 
 
 if __name__ == "__main__":
-    if not os.path.isdir(os.path.join(SESS_ROOT, WORKSPACE_DIR)):
-        print(f"workspace session dir missing: {os.path.join(SESS_ROOT, WORKSPACE_DIR)}", flush=True)
-        sys.exit(1)
     main()

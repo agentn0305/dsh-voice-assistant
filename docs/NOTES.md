@@ -130,6 +130,11 @@
   - 动机：整段朗读 600 字要 40 秒以上，用户明确要求「只播结论」
   - 代价：每条长回复多一次 API 调用（实测 494–1223 ms），失败时回退规则截取（去代码块/表格/链接，截到标点）
   - 开关：AR_SUMMARY=off 回到整段念；测试 tests/test_auto_read_summary.py（7 例，urlopen 打桩不联网）
+- 多工作区（2026-12）：原先只盯 `AR_WORKSPACE=--home-ubuntu-project-test--` 一个目录，且只跟「最近写入的那个会话」
+  - 现在 `AR_WORKSPACE=*`（默认）覆盖 `~/.dsh/sessions` 下全部工作区；也可写逗号分隔白名单
+  - 每个会话独立游标（lines/size/buf），互不干扰；文件没变就跳过解压（`size` 短路）
+  - `AR_ACTIVE_WINDOW=600`：只轮询最近 10 分钟内被写过的会话，避免 1.5 秒一遍地把几十个旧会话全解压一遍
+  - 代价：同一时刻两个会话都在说话时会同时播（各播各的），没有互斥；测试 tests/test_auto_read_multi.py（7 例）
 
 ## B · systemd 常驻（已完成）
 - `~/.config/systemd/user/dsh-tts.service`（kokoro，zf_xiaoyi，Restart=always）
